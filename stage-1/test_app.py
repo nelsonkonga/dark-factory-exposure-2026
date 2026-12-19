@@ -1,9 +1,12 @@
+import http.client
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from http.server import ThreadingHTTPServer
 
-from app import ExposureService
+from app import ExposureService, Handler
 
 
 class ExposureServiceTests(unittest.TestCase):
@@ -102,6 +105,49 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(response["exposures"], [])
         self.assertEqual(len(self.service.state["exposure_history"]), 1)
+
+    def test_http_import_accepts_export_larger_than_two_megabytes(self):
+        body = '{"package":"libz","version":"1.0.0","day":0}'
+        response = {"error": {"code": "already_released", "message": "That package version has already been released."}}
+        self.service.state["releases"] = {"libz": {"1.0.0": 0}}
+        self.service.state["idempotency"] = {
+            f"feed:large-key-{index}": {
+                "path": "/releases",
+                "body": body,
+                "status": 409,
+                "response": response,
+            }
+            for index in range(16000)
+        }
+        export_status, export = self.call("GET", "/_test/export")
+        self.assertEqual(export_status, 200)
+        payload = json.dumps(export, separators=(",", ":")).encode()
+        self.assertGreater(len(payload), 2 * 1024 * 1024)
+
+        self.service.state["idempotency"] = {}
+        self.service.store.save()
+        Handler.service = self.service
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
+            connection.request(
+                "POST",
+                "/_test/import",
+                body=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            result = connection.getresponse()
+            result.read()
+            self.assertEqual(result.status, 204)
+            connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+        self.assertEqual(len(self.service.state["idempotency"]), 16000)
 
     def test_plan_uses_released_upgrade_and_respects_window(self):
         self.open_exposure()

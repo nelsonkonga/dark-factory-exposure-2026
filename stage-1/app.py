@@ -16,7 +16,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 VERSION_RE = re.compile(r"(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\Z")
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
-MAX_BODY = 2 * 1024 * 1024
 
 
 class ApiError(Exception):
@@ -812,7 +811,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(length_text)
         except ValueError:
             length = -1
-        if length < 0 or length > MAX_BODY:
+        if length < 0:
             status, body = ApiError(422, "validation_failed", "The request body is invalid.").response()
         else:
             raw = self.rfile.read(length) if length else b""
