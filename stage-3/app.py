@@ -1229,6 +1229,36 @@ class ExposureService:
                 del self._current_plan_upgrades
             if not added:
                 break
+        # Rule 4: if the walk ended with spare slots, finish by adding one
+        # fewest-upgrade set for the first remaining windowed exposure it can close.
+        while self._plan_slot_count(upgrades)<slots:
+            added=False
+            for _,deployment_id,advisory_id,exposure in candidates:
+                deployment=self.state["deployments"][deployment_id]
+                selected=[u for u in upgrades if u["deployment_id"]==deployment_id]
+                simulated=copy.deepcopy(deployment)
+                for upgrade in selected:
+                    simulated["packages"][package_key(upgrade["ecosystem"],upgrade["package"])]=upgrade["version"]
+                advisory=self.state["advisories"][advisory_id]
+                eco=advisory["ecosystem"]
+                current=simulated["packages"].get(package_key(eco,advisory["package"]))
+                if current is None or not any(self.in_range(eco,current,r) for r in advisory["ranges"]):
+                    continue
+                self._current_plan_upgrades=upgrades
+                selected_set,cost=self.fallback_set_for_exposure(
+                    deployment,exposure,slots,self._plan_slot_count(upgrades),already_groups
+                )
+                if selected_set is not None:
+                    for upgrade in selected_set:
+                        upgrades.append({"deployment_id":deployment_id,**upgrade})
+                        if upgrade["ecosystem"]!="plain":
+                            already_groups.add((upgrade["ecosystem"],upgrade["package"],upgrade["version"]))
+                    added=True
+                    break
+            if hasattr(self,"_current_plan_upgrades"):
+                del self._current_plan_upgrades
+            if not added:
+                break
         plan = {"day":day,"slots":slots,"upgrades":upgrades}
         self.state["plans"][str(day)] = plan
         return 201, {"plan":plan}
