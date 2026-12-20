@@ -473,6 +473,55 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertIn(("libz","2.0.0"),upgrades)
         self.assertIn(("api","2.0.0"),upgrades)
 
+    def test_dependency_set_can_reuse_a_shared_slot(self):
+        self.call("POST", "/_test/reset", {
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [3]},
+                {"deployment_id": "d2", "team_id": "t1", "criticality": 3, "windows": [3]},
+            ],
+            "feed_token": "feed-token", "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        })
+        releases = [
+            ("libz", "1.0.0", []), ("libz", "1.1.0", []), ("libz", "1.2.0", []),
+            ("api", "1.0.0", [{"package": "libz", "range": {"introduced": "1.0.0", "fixed": "1.2.0"}}]),
+            ("api", "1.1.0", [{"package": "libz", "range": {"introduced": "1.2.0", "fixed": None}}]),
+            ("cli", "3.0.0", [{"package": "libz", "range": {"introduced": "1.0.0", "fixed": None}}]),
+        ]
+        for index, (package, version, requires) in enumerate(releases):
+            self.call("POST", "/releases", {
+                "ecosystem": "wren", "package": package, "version": version,
+                "day": 0, "requires": requires,
+            }, "feed-token", f"shared-dependency-release-{index}")
+        self.call("POST", "/deployments/d1/scans", {
+            "day": 0, "packages": [
+                {"ecosystem": "wren", "package": "api", "version": "1.0.0"},
+                {"ecosystem": "wren", "package": "libz", "version": "1.0.0"},
+            ],
+        }, "scanner-token", "shared-dependency-scan-d1")
+        self.call("POST", "/deployments/d2/scans", {
+            "day": 0, "packages": [
+                {"ecosystem": "wren", "package": "cli", "version": "3.0.0"},
+                {"ecosystem": "wren", "package": "libz", "version": "1.1.0"},
+            ],
+        }, "scanner-token", "shared-dependency-scan-d2")
+        self.call("POST", "/advisories", {
+            "ecosystem": "wren", "advisory_id": "SHARED", "package": "libz",
+            "ranges": [{"introduced": None, "fixed": "1.2.0"}],
+            "severity": 90, "likelihood": 100, "day": 1,
+        }, "feed-token", "shared-dependency-advisory")
+        status, response = self.call("POST", "/plans", {
+            "day": 3, "slots": 2,
+        }, "ops-token", "shared-dependency-plan")
+        self.assertEqual(status, 201)
+        upgrades = {(u["deployment_id"], u["package"], u["version"])
+                    for u in response["plan"]["upgrades"]}
+        self.assertIn(("d1", "libz", "1.2.0"), upgrades)
+        self.assertIn(("d1", "api", "1.1.0"), upgrades)
+        self.assertIn(("d2", "libz", "1.2.0"), upgrades)
+        self.assertEqual(self.service._plan_slot_count(response["plan"]["upgrades"]), 2)
+
     def test_wren_freeze_yank_and_oldest_target_policy(self):
         for package, version, key in (
             ("libz","1.0.0","wfix-libz-1"),("libz","1.2.0","wfix-libz-12"),

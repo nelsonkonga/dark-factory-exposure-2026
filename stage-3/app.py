@@ -1114,27 +1114,25 @@ class ExposureService:
         ))
         candidates=list({(u["ecosystem"],u["package"],u["version"]):u for u in candidates}.values())
         remaining=slots-used_slots
-        for count in range(1,min(len(candidates),remaining)+1):
+        for count in range(1,len(candidates)+1):
             for selected in combinations(candidates,count):
                 selected_keys={(u["ecosystem"],u["package"]) for u in selected}
                 if len(selected_keys)!=len(selected):
                     continue
+                slot_groups=set(already_groups)
+                cost=0
+                for upgrade in selected:
+                    group=(upgrade["ecosystem"],upgrade["package"],upgrade["version"])
+                    if upgrade["ecosystem"]!="plain" and group in slot_groups:
+                        continue
+                    cost+=1
+                    if upgrade["ecosystem"]!="plain":
+                        slot_groups.add(group)
+                if cost>remaining:
+                    continue
                 combined=copy.deepcopy(existing)
                 combined.extend({"deployment_id":deployment["deployment_id"],**u} for u in selected)
                 if not self.upgrades_rule3_holds(deployment,combined):
-                    continue
-                slot_groups=set(already_groups)
-                cost=0
-                for u in selected:
-                    group=(u["ecosystem"],u["package"],u["version"])
-                    if u["ecosystem"]!="plain" and group in already_groups:
-                        continue
-                    if u["ecosystem"]!="plain" and group in slot_groups:
-                        continue
-                    cost+=1
-                    if u["ecosystem"]!="plain":
-                        slot_groups.add(group)
-                if cost>slots-used_slots:
                     continue
                 if self.set_closes_exposure(deployment,exposure,combined):
                     return list(selected),cost
