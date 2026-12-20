@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 
-from app import ExposureService, Handler
+from app import ExposureService, Handler, cmp_crane, cmp_crane_part
 
 
 class ExposureServiceTests(unittest.TestCase):
@@ -261,7 +261,7 @@ class ExposureServiceTests(unittest.TestCase):
         }, "scanner-token", "heron-scan")
         self.call("POST", "/advisories", {
             "ecosystem": "heron", "advisory_id": "H1", "package": "libz",
-            "ranges": [{"introduced": "1.9", "fixed": "2.0"}],
+            "ranges": [{"introduced": "1.9", "fixed": "2.1"}],
             "severity": 80, "likelihood": 100, "day": 2,
         }, "feed-token", "heron-advisory")
         status, _ = self.call("POST", "/yanks", {
@@ -284,6 +284,65 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("data-testid=\"dashboard-token\"", body)
         self.assertIn("data-testid=\"exposures-ecosystem\"", body)
+
+    def test_crane_letters_are_case_sensitive_and_tilde_orders_before_end(self):
+        self.assertLess(cmp_crane("1.0~rc1-1", "1.0-1"), 0)
+        self.assertLess(cmp_crane("1.0A", "1.0a"), 0)
+        self.assertLess(cmp_crane("1.0~", "1.0"), 0)
+        self.assertLess(cmp_crane_part("A", "a"), 0)
+
+    def test_freeze_idempotency_and_stale_checks_precede_unknown_deployment(self):
+        self.service.state["max_day"] = 10
+        status, response = self.call("POST", "/freezes", {
+            "deployment_id": "missing", "from": 20, "until": 21, "day": 9,
+        }, "ops-token", "freeze-order")
+        self.assertEqual(status, 409)
+        self.assertEqual(response["error"]["code"], "stale_time")
+
+        self.service.state["max_day"] = 0
+        status, _ = self.call("POST", "/freezes", {
+            "deployment_id": "d1", "from": 1, "until": 2, "day": 1,
+        }, "ops-token", "freeze-repeat")
+        self.assertEqual(status, 201)
+        status, response = self.call("POST", "/freezes", {
+            "deployment_id": "missing", "from": 1, "until": 2, "day": 1,
+        }, "ops-token", "freeze-repeat")
+        self.assertEqual(status, 409)
+        self.assertEqual(response["error"]["code"], "idempotency_key_reuse")
+
+    def test_shared_non_plain_slot_does_not_skip_later_deployments(self):
+        self.call("POST", "/_test/reset", {
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0]},
+                {"deployment_id": "d2", "team_id": "t1", "criticality": 3, "windows": [0]},
+            ],
+            "feed_token": "feed-token",
+            "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        })
+        self.call("POST", "/releases", {
+            "ecosystem": "heron", "package": "libz", "version": "2.1", "day": 0,
+        }, "feed-token", "shared-release")
+        self.call("POST", "/releases", {
+            "ecosystem": "heron", "package": "libz", "version": "1.9", "day": 0,
+        }, "feed-token", "shared-release-current")
+        self.call("POST", "/deployments/d1/scans", {
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "1.9"}],
+        }, "scanner-token", "shared-scan-d1")
+        self.call("POST", "/deployments/d2/scans", {
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "1.9"}],
+        }, "scanner-token", "shared-scan-d2")
+        self.call("POST", "/advisories", {
+            "ecosystem": "heron", "advisory_id": "H1", "package": "libz",
+            "ranges": [{"introduced": "1.9", "fixed": "2.1"}],
+            "severity": 80, "likelihood": 100, "day": 2,
+        }, "feed-token", "shared-advisory")
+        status, response = self.call("POST", "/plans", {
+            "day": 7, "slots": 1,
+        }, "ops-token", "shared-plan")
+        self.assertEqual(status, 201)
+        self.assertEqual([u["deployment_id"] for u in response["plan"]["upgrades"]], ["d1", "d2"])
 
 
 if __name__ == "__main__":

@@ -207,7 +207,7 @@ def non_digit_rank_char(char):
     if char == "~":
         return -1
     if char.isalpha() and char.isascii():
-        return 1 + ord(char.lower())
+        return 1 + ord(char)
     if char == ".":
         return 1000
     if char == "+":
@@ -467,12 +467,14 @@ class ExposureService:
         if route == "freeze_create":
             body = self.body(raw)
             command = self.validate_freeze(body)
-            deployment = self.state["deployments"].get(command["deployment_id"])
-            if deployment is None:
-                error(404, "not_found", "The requested resource was not found.")
-            if identity["kind"] == "team" and deployment["team_id"] != identity["team_id"]:
-                error(404, "not_found", "The requested resource was not found.")
-            return self.mutate(identity, path, body, headers, lambda: self.freeze(deployment, command))
+            def freeze_after_checks():
+                deployment = self.state["deployments"].get(command["deployment_id"])
+                if deployment is None:
+                    error(404, "not_found", "The requested resource was not found.")
+                if identity["kind"] == "team" and deployment["team_id"] != identity["team_id"]:
+                    error(404, "not_found", "The requested resource was not found.")
+                return self.freeze(deployment, command)
+            return self.mutate(identity, path, body, headers, freeze_after_checks)
 
         if route in ("release_create", "advisory_create", "token_create", "plan_create", "yank_create"):
             body = self.body(raw)
