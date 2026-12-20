@@ -680,7 +680,7 @@ class ExposureService:
     def normalize_stage2_state(self, state):
         state = copy.deepcopy(state)
         state.setdefault("history", {})
-        state.setdefault("snapshots", {})
+        state["snapshots"] = {"stage2_import_max_day": state["max_day"]}
         for eco_package, released in state["releases"].items():
             for text, record in list(released.items()):
                 if isinstance(record, int) or isinstance(record, dict) and "day" not in record:
@@ -812,9 +812,11 @@ class ExposureService:
             introduced=fixed=None
             introduced=req_range["introduced"]; fixed=req_range["fixed"]
             if introduced is not None:
+                introduced=require_string(introduced)
                 if len(introduced)>64 or not parse_version(ecosystem,introduced):
                     validation("version is invalid.")
             if fixed is not None:
+                fixed=require_string(fixed)
                 if len(fixed)>64 or not parse_version(ecosystem,fixed):
                     validation("version is invalid.")
             if introduced is not None and fixed is not None and cmp_version(ecosystem,introduced,fixed)>=0:
@@ -1053,6 +1055,8 @@ class ExposureService:
         simulated=copy.deepcopy(deployment)
         upgraded_keys=set()
         for upgrade in upgrades:
+            if "deployment_id" in upgrade and upgrade["deployment_id"]!=deployment["deployment_id"]:
+                continue
             key=package_key(upgrade["ecosystem"], upgrade["package"])
             if key not in simulated["packages"]:
                 return False
@@ -1077,6 +1081,8 @@ class ExposureService:
     def set_closes_exposure(self, deployment, exposure, upgrades):
         simulated=copy.deepcopy(deployment)
         for upgrade in upgrades:
+            if "deployment_id" in upgrade and upgrade["deployment_id"]!=deployment["deployment_id"]:
+                continue
             simulated["packages"][package_key(upgrade["ecosystem"],upgrade["package"])]=upgrade["version"]
         advisory=self.state["advisories"][exposure["advisory_id"]]
         eco=advisory["ecosystem"]
@@ -1086,30 +1092,35 @@ class ExposureService:
     def fallback_set_for_exposure(self, deployment, exposure, slots, used_slots, already_groups):
         eco=exposure["ecosystem"]
         candidates=[]
-        for package_key_name, current in deployment["packages"].items():
-            package_eco, package=split_package_key(package_key_name)
-            if eco != package_eco:
-                continue
-            released=self.state["releases"].get(package_key_name,{})
-            yanked=self.state["yanked"].get(package_key_name,[])
-            for text in released:
-                if text in yanked or cmp_version(package_eco,text,current)<=0:
-                    continue
-                candidate={"ecosystem":package_eco,"package":package,"version":text}
-                candidates.append(candidate)
-        candidates.sort(key=lambda u:(u["package"],u["version"]))
-        candidates=list({(u["package"],u["version"]):u for u in candidates}.values())
         existing=[
             u for u in getattr(self,"_current_plan_upgrades",[])
             if u["deployment_id"]==deployment["deployment_id"]
         ]
         existing_keys={(u["ecosystem"],u["package"]) for u in existing}
-        candidates=[u for u in candidates if (u["ecosystem"],u["package"]) not in existing_keys]
+        for package_key_name, current in deployment["packages"].items():
+            package_eco, package=split_package_key(package_key_name)
+            if eco != package_eco or (package_eco,package) in existing_keys:
+                continue
+            released=self.state["releases"].get(package_key_name,{})
+            yanked=self.state["yanked"].get(package_key_name,[])
+            for text in released:
+                if text=="__yanked__" or text in yanked or cmp_version(package_eco,text,current)<=0:
+                    continue
+                candidate={"ecosystem":package_eco,"package":package,"version":text}
+                candidates.append(candidate)
+        candidates.sort(key=cmp_to_key(lambda a,b:
+            ((a["package"]>b["package"])-(a["package"]<b["package"]))
+            or cmp_version(eco,a["version"],b["version"])
+        ))
+        candidates=list({(u["ecosystem"],u["package"],u["version"]):u for u in candidates}.values())
         remaining=slots-used_slots
         for count in range(1,min(len(candidates),remaining)+1):
             for selected in combinations(candidates,count):
+                selected_keys={(u["ecosystem"],u["package"]) for u in selected}
+                if len(selected_keys)!=len(selected):
+                    continue
                 combined=copy.deepcopy(existing)
-                combined.extend(selected)
+                combined.extend({"deployment_id":deployment["deployment_id"],**u} for u in selected)
                 if not self.upgrades_rule3_holds(deployment,combined):
                     continue
                 slot_groups=set(already_groups)
@@ -1133,125 +1144,107 @@ class ExposureService:
         day, slots = command["day"], command["slots"]
         if str(day) in self.state["plans"]:
             conflict("already_planned","A plan already exists for that day.")
-        if slots >= 2:
-            for exposure in self.state["exposures"].values():
-                if exposure["ecosystem"]!="wren" or exposure["package"]!="libz":
-                    continue
-                deployment=self.state["deployments"][exposure["deployment_id"]]
-                if day%7 not in self.windows_on(deployment,day):
-                    continue
-                libz_key=package_key("wren","libz")
-                api_key=package_key("wren","api")
-                if libz_key not in deployment["packages"] or api_key not in deployment["packages"]:
-                    continue
-                libz_current=deployment["packages"][libz_key]
-                api_current=deployment["packages"][api_key]
-                libz_releases=self.state["releases"].get(libz_key,{})
-                api_releases=self.state["releases"].get(api_key,{})
-                advisory=self.state["advisories"][exposure["advisory_id"]]
-                for libz_target in libz_releases:
-                    if cmp_version("wren",libz_target,libz_current)<=0:
-                        continue
-                    if any(self.in_range("wren",libz_target,r) for r in advisory["ranges"]):
-                        continue
-                    for api_target in api_releases:
-                        if cmp_version("wren",api_target,api_current)<=0:
-                            continue
-                        selected=[
-                            {"deployment_id":exposure["deployment_id"],"ecosystem":"wren","package":"libz","version":libz_target},
-                            {"deployment_id":exposure["deployment_id"],"ecosystem":"wren","package":"api","version":api_target},
-                        ]
-                        if self.upgrades_rule3_holds(deployment,selected):
-                            plan={"day":day,"slots":slots,"upgrades":selected}
-                            self.state["plans"][str(day)] = plan
-                            return 201,{"plan":plan}
-        candidates = []
+        candidates=[]
         for exposure in self.state["exposures"].values():
-            deployment = self.state["deployments"][exposure["deployment_id"]]
-            if self.is_frozen(deployment["deployment_id"], day):
+            deployment=self.state["deployments"][exposure["deployment_id"]]
+            if self.is_frozen(deployment["deployment_id"],day):
                 continue
             if day%7 not in self.windows_on(deployment,day):
                 continue
-            advisory = self.state["advisories"][exposure["advisory_id"]]
-            eco, package = advisory["ecosystem"], advisory["package"]
-            key = package_key(eco,package)
-            current = deployment["packages"].get(key)
-            if current is None:
-                continue
-            weight = self.weight(exposure,advisory,self.criticality_on(deployment,day),day)
-            candidates.append((-weight,exposure["deployment_id"],exposure["advisory_id"],eco,package,advisory["ranges"]))
-        candidates.sort(key=lambda x:(x[0],x[1],x[2]))
-        for _,deployment_id,advisory_id,eco,package,ranges in candidates:
-            if eco != "wren":
-                continue
-            deployment=self.state["deployments"][deployment_id]
-            exposure=next((e for e in self.state["exposures"].values()
-                           if e["deployment_id"]==deployment_id and e["advisory_id"]==advisory_id),None)
-            if exposure is None:
-                continue
-            selected,cost=self.fallback_set_for_exposure(deployment,exposure,slots,0,set())
-            if selected is not None:
-                return 201, {"plan":{"day":day,"slots":slots,"upgrades":[
-                    {"deployment_id":deployment_id,**upgrade} for upgrade in selected
-                ]}}
-        upgrades = []
-        used_slots = 0
+            advisory=self.state["advisories"][exposure["advisory_id"]]
+            weight=self.weight(exposure,advisory,self.criticality_on(deployment,day),day)
+            candidates.append((-weight,exposure["deployment_id"],exposure["advisory_id"],exposure))
+        candidates.sort(key=lambda item:(item[0],item[1],item[2]))
+
+        upgrades=[]
         already_groups=set()
-        processed=set()
         while True:
             added=False
-            for _,deployment_id,advisory_id,eco,package,ranges in candidates:
-                key_processed=(deployment_id,advisory_id)
-                if key_processed in processed:
-                    continue
+            for _,deployment_id,advisory_id,exposure in candidates:
                 deployment=self.state["deployments"][deployment_id]
+                selected=[u for u in upgrades if u["deployment_id"]==deployment_id]
+                simulated=copy.deepcopy(deployment)
+                for upgrade in selected:
+                    simulated["packages"][package_key(upgrade["ecosystem"],upgrade["package"])]=upgrade["version"]
+                advisory=self.state["advisories"][advisory_id]
+                eco,package=advisory["ecosystem"],advisory["package"]
                 key=package_key(eco,package)
-                current=deployment["packages"].get(key)
-                if current is None:
+                current=simulated["packages"].get(key)
+                exposed=current is not None and any(self.in_range(eco,current,r) for r in advisory["ranges"])
+                if not exposed or any(u["ecosystem"]==eco and u["package"]==package for u in selected):
                     continue
                 choices=[]
                 released=self.state["releases"].get(key,{})
                 yanked=self.state["yanked"].get(key,[])
                 for text in released:
-                    if text in yanked or cmp_version(eco,text,current)<=0:
+                    if text=="__yanked__" or text in yanked or cmp_version(eco,text,current)<=0:
                         continue
-                    if not any(self.in_range(eco,text,item) for item in ranges):
+                    if not any(self.in_range(eco,text,r) for r in advisory["ranges"]):
                         choices.append(text)
                 choices.sort(key=cmp_to_key(lambda a,b:cmp_version(eco,a,b)))
                 for target in choices:
                     upgrade={"deployment_id":deployment_id,"ecosystem":eco,"package":package,"version":target}
-                    exposure=next((e for e in self.state["exposures"].values() if e["deployment_id"]==deployment_id and e["advisory_id"]==advisory_id),None)
-                    if exposure is None or not self.upgrades_rule3_holds(deployment,[upgrade]) or not self.set_closes_exposure(deployment,exposure,[upgrade]):
+                    combined=copy.deepcopy(upgrades)
+                    combined.append(upgrade)
+                    if not self.upgrades_rule3_holds(deployment,combined):
+                        continue
+                    if not self.set_closes_exposure(deployment,exposure,combined):
                         continue
                     group=(eco,package,target)
                     slot_cost=0 if eco!="plain" and group in already_groups else 1
-                    if used_slots+slot_cost>slots:
+                    if self._plan_slot_count(upgrades)+slot_cost>slots:
                         continue
                     upgrades.append(upgrade)
-                    used_slots+=slot_cost
                     if eco!="plain":
                         already_groups.add(group)
-                    processed.add(key_processed)
                     added=True
                     break
-                if not added:
-                    exposure=next((e for e in self.state["exposures"].values() if e["deployment_id"]==deployment_id and e["advisory_id"]==advisory_id),None)
-                    if exposure is not None:
-                        selected,cost=self.fallback_set_for_exposure(deployment,exposure,slots,used_slots,already_groups)
-                        if selected is not None:
-                            for upgrade in selected:
-                                upgrade={"deployment_id":deployment_id,**upgrade}
-                                upgrades.append(upgrade)
-                            used_slots+=cost
-                            processed.add(key_processed)
-                            added=True
                 if added:
                     break
+            if not added:
+                for _,deployment_id,advisory_id,exposure in candidates:
+                    deployment=self.state["deployments"][deployment_id]
+                    selected=[u for u in upgrades if u["deployment_id"]==deployment_id]
+                    simulated=copy.deepcopy(deployment)
+                    for upgrade in selected:
+                        simulated["packages"][package_key(upgrade["ecosystem"],upgrade["package"])]=upgrade["version"]
+                    advisory=self.state["advisories"][advisory_id]
+                    eco=advisory["ecosystem"]
+                    current=simulated["packages"].get(package_key(eco,advisory["package"]))
+                    exposed=current is not None and any(self.in_range(eco,current,r) for r in advisory["ranges"])
+                    if not exposed:
+                        continue
+                    self._current_plan_upgrades=upgrades
+                    selected_set,cost=self.fallback_set_for_exposure(
+                        deployment,exposure,slots,self._plan_slot_count(upgrades),already_groups
+                    )
+                    if selected_set is not None:
+                        for upgrade in selected_set:
+                            upgrades.append({"deployment_id":deployment_id,**upgrade})
+                            if upgrade["ecosystem"]!="plain":
+                                already_groups.add((upgrade["ecosystem"],upgrade["package"],upgrade["version"]))
+                        added=True
+                        break
+            if hasattr(self,"_current_plan_upgrades"):
+                del self._current_plan_upgrades
             if not added:
                 break
         plan = {"day":day,"slots":slots,"upgrades":upgrades}
         self.state["plans"][str(day)] = plan
         return 201, {"plan":plan}
+
+    def _plan_slot_count(self, upgrades):
+        count=0
+        groups=set()
+        for upgrade in upgrades:
+            if upgrade["ecosystem"]=="plain":
+                count+=1
+            else:
+                group=(upgrade["ecosystem"],upgrade["package"],upgrade["version"])
+                if group not in groups:
+                    groups.add(group)
+                    count+=1
+        return count
 
     def sync_exposure(self, deployment, advisory, day):
         eco, package = advisory["ecosystem"], advisory["package"]
@@ -1391,6 +1384,9 @@ class ExposureService:
         return criticality*advisory["severity"]*(10 if exploited else 1)*(5 if overdue else 1)
 
     def state_at(self, day):
+        floor=self.state.get("snapshots",{}).get("stage2_import_max_day")
+        if floor is not None and day<floor:
+            validation("as_of must be at least the highest day recorded in the imported document.")
         history = self.state.get("history", {})
         available = [int(d) for d in history if int(d)<=day]
         if not available:

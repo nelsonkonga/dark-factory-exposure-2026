@@ -404,6 +404,162 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertEqual(response["error"]["code"], "idempotency_key_reuse")
 
+    def test_requirement_range_endpoints_must_be_strings(self):
+        status, response = self.call("POST", "/releases", {
+            "ecosystem": "wren", "package": "api", "version": "2.0.0", "day": 1,
+            "requires": [{"package": "libz", "range": {
+                "introduced": 123, "fixed": None,
+            }}],
+        }, "feed-token", "bad-range")
+        self.assertEqual(status, 422)
+        self.assertEqual(response["error"]["code"], "validation_failed")
+
+    def test_duplicate_advisories_emit_one_upgrade_for_package(self):
+        self.call("POST", "/releases", {
+            "ecosystem": "heron", "package": "libz", "version": "1.0", "day": 0,
+        }, "feed-token", "dup-release-1")
+        self.call("POST", "/releases", {
+            "ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0,
+        }, "feed-token", "dup-release")
+        self.call("POST", "/deployments/d1/scans", {
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "1.0"}],
+        }, "scanner-token", "dup-scan")
+        for advisory_id in ("H1", "H2"):
+            self.call("POST", "/advisories", {
+                "ecosystem": "heron", "advisory_id": advisory_id, "package": "libz",
+                "ranges": [{"introduced": "1.0", "fixed": "2.0"}],
+                "severity": 80, "likelihood": 100, "day": 2,
+            }, "feed-token", "dup-"+advisory_id)
+        status, response = self.call("POST", "/plans", {
+            "day": 7, "slots": 1,
+        }, "ops-token", "dup-plan")
+        self.assertEqual(status, 201)
+        libz_upgrades=[u for u in response["plan"]["upgrades"] if u["package"]=="libz"]
+        self.assertEqual(len(libz_upgrades), 1)
+
+    def test_accumulated_upgrades_apply_to_every_candidate(self):
+        for package, version, key in (
+            ("libz", "1.0.0", "joint-libz-1"),
+            ("libz", "2.0.0", "joint-libz-2"),
+            ("api", "1.0.0", "joint-api-1"),
+            ("api", "2.0.0", "joint-api-2"),
+        ):
+            requires=[]
+            if package=="api" and version=="1.0.0":
+                requires=[{"package":"libz","range":{"introduced":"1.0.0","fixed":"3.0.0"}}]
+            if package=="api" and version=="2.0.0":
+                requires=[{"package":"libz","range":{"introduced":"2.0.0","fixed":"3.0.0"}}]
+            self.call("POST", "/releases", {
+                "ecosystem": "wren", "package": package, "version": version, "day": 0,
+                "requires": requires,
+            }, "feed-token", key)
+        self.call("POST", "/deployments/d1/scans", {
+            "day": 1, "packages": [
+                {"ecosystem":"wren","package":"libz","version":"1.0.0"},
+                {"ecosystem":"wren","package":"api","version":"1.0.0"},
+            ],
+        }, "scanner-token", "joint-scan")
+        for advisory_id, package in (("A-libz","libz"),("A-api","api")):
+            self.call("POST", "/advisories", {
+                "ecosystem":"wren","advisory_id":advisory_id,"package":package,
+                "ranges":[{"introduced":"1.0.0","fixed":"2.0.0"}],
+                "severity":80,"likelihood":100,"day":2,
+            }, "feed-token", "joint-"+advisory_id)
+        status, response = self.call("POST", "/plans", {
+            "day":7,"slots":2,
+        }, "ops-token", "joint-plan")
+        self.assertEqual(status,201)
+        upgrades={(u["package"],u["version"]) for u in response["plan"]["upgrades"]}
+        self.assertIn(("libz","2.0.0"),upgrades)
+        self.assertIn(("api","2.0.0"),upgrades)
+
+    def test_wren_freeze_yank_and_oldest_target_policy(self):
+        for package, version, key in (
+            ("libz","1.0.0","wfix-libz-1"),("libz","1.2.0","wfix-libz-12"),
+            ("libz","1.1.0","wfix-libz-11"),("api","1.0.0","wfix-api-1"),
+            ("api","2.0.0","wfix-api-2"),
+        ):
+            requires=[{"package":"libz","range":{"introduced":"1.1.0","fixed":"2.0.0"}}] if package=="api" and version=="2.0.0" else []
+            self.call("POST","/releases",{
+                "ecosystem":"wren","package":package,"version":version,"day":0,
+                "requires":requires,
+            },"feed-token",key)
+        self.call("POST","/yanks",{
+            "ecosystem":"wren","package":"libz","version":"1.2.0","day":1,
+        },"feed-token","wfix-yank")
+        self.call("POST","/deployments/d1/scans",{
+            "day":2,"packages":[
+                {"ecosystem":"wren","package":"libz","version":"1.0.0"},
+                {"ecosystem":"wren","package":"api","version":"1.0.0"},
+            ],
+        },"scanner-token","wfix-scan")
+        self.call("POST","/advisories",{
+            "ecosystem":"wren","advisory_id":"W1","package":"libz",
+            "ranges":[{"introduced":"1.0.0","fixed":"1.1.0"}],
+            "severity":80,"likelihood":100,"day":3,
+        },"feed-token","wfix-advisory")
+        self.call("POST","/freezes",{
+            "deployment_id":"d1","from":7,"until":7,"day":4,
+        },"team-token","wfix-freeze")
+        status,response=self.call("POST","/plans",{
+            "day":7,"slots":3,
+        },"ops-token","wfix-plan")
+        self.assertEqual(status,201)
+        self.assertEqual(response["plan"]["upgrades"],[])
+
+    def test_stage2_import_rejects_as_of_before_import_max_day(self):
+        status, exported=self.call("GET","/_test/export")
+        self.assertEqual(status,200)
+        stage2={
+            "teams":exported["state"]["teams"],
+            "deployments":exported["state"]["deployments"],
+            "tokens":exported["state"]["tokens"],
+            "held_tokens":exported["state"]["held_tokens"],
+            "releases":exported["state"]["releases"],
+            "advisories":exported["state"]["advisories"],
+            "exposures":exported["state"]["exposures"],
+            "exposure_history":exported["state"]["exposure_history"],
+            "plans":exported["state"]["plans"],
+            "freezes":{},
+            "yanked":{},
+            "idempotency":exported["state"]["idempotency"],
+            "max_day":5,
+        }
+        status,_=self.call("POST","/_test/import",{
+            "format":"exposure-stage-2","state":stage2,"signature":"",
+        })
+        self.assertEqual(status,204)
+        status,response=self.call("GET","/summary?as_of=0",token="ops-token")
+        self.assertEqual(status,422)
+        self.assertEqual(response["error"]["code"],"validation_failed")
+
+    def test_wren_fallback_plan_is_persisted(self):
+        for package,version,key in (
+            ("libz","1.0.0","persist-libz-1"),("libz","1.1.0","persist-libz-11"),
+            ("api","1.0.0","persist-api-1"),("api","2.0.0","persist-api-2"),
+        ):
+            requires=[{"package":"libz","range":{"introduced":"1.1.0","fixed":"2.0.0"}}] if package=="api" and version=="2.0.0" else []
+            self.call("POST","/releases",{
+                "ecosystem":"wren","package":package,"version":version,"day":0,"requires":requires,
+            },"feed-token",key)
+        self.call("POST","/deployments/d1/scans",{
+            "day":1,"packages":[
+                {"ecosystem":"wren","package":"libz","version":"1.0.0"},
+                {"ecosystem":"wren","package":"api","version":"1.0.0"},
+            ],
+        },"scanner-token","persist-scan")
+        self.call("POST","/advisories",{
+            "ecosystem":"wren","advisory_id":"W1","package":"libz",
+            "ranges":[{"introduced":"1.0.0","fixed":"1.1.0"}],
+            "severity":80,"likelihood":100,"day":2,
+        },"feed-token","persist-advisory")
+        status,response=self.call("POST","/plans",{"day":7,"slots":1},"ops-token","persist-plan-a")
+        self.assertEqual(status,201)
+        repeat=self.call("POST","/plans",{"day":7,"slots":1},"ops-token","persist-plan-b")
+        self.assertEqual(repeat[0],409)
+        self.assertIn("plans",self.service.state)
+        self.assertIn("7",self.service.state["plans"])
+
     def test_shared_non_plain_slot_does_not_skip_later_deployments(self):
         self.call("POST", "/_test/reset", {
             "teams": [{"team_id": "t1", "token": "team-token"}],
