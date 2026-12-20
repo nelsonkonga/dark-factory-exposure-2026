@@ -1,0 +1,1195 @@
+#!/usr/bin/env python3
+import copy
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+from functools import cmp_to_key
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
+PLAIN_RE = re.compile(r"(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\Z")
+NUMBER_RE = r"(?:0|[1-9][0-9]{0,8})"
+
+
+class ApiError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def error(status, code, message):
+    raise ApiError(status, code, message)
+
+
+def validation(message="The request is invalid."):
+    error(422, "validation_failed", message)
+
+
+def conflict(code, message):
+    error(409, code, message)
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def require_object(value, fields):
+    if not isinstance(value, dict) or set(value) != set(fields):
+        validation()
+    return value
+
+
+def require_fields(value, allowed, required):
+    if not isinstance(value, dict) or not set(required).issubset(value) or not set(value).issubset(allowed):
+        validation()
+
+
+def require_string(value):
+    if not isinstance(value, str) or not value:
+        validation()
+    return value
+
+
+def require_day(value):
+    if not is_int(value) or value < 0:
+        validation("day must be a non-negative integer.")
+    return value
+
+
+def require_int(value, low, high, field):
+    if not is_int(value) or value < low or value > high:
+        validation(f"{field} is out of range.")
+    return value
+
+
+def require_id(value):
+    if not isinstance(value, str) or ID_RE.fullmatch(value) is None:
+        validation("id is invalid.")
+    return value
+
+
+def require_package(value):
+    if not isinstance(value, str) or PACKAGE_RE.fullmatch(value) is None:
+        validation("package is invalid.")
+    return value
+
+
+def require_ecosystem(value):
+    ecosystem = value
+    if ecosystem not in ECOSYSTEMS:
+        validation("ecosystem is invalid.")
+    return ecosystem
+
+
+def cmp_plain(a, b):
+    aa = tuple(int(x) for x in a.split("."))
+    bb = tuple(int(x) for x in b.split("."))
+    return (aa > bb) - (aa < bb)
+
+
+def parse_wren(text):
+    match = re.fullmatch(r"(" + NUMBER_RE + r")\.(" + NUMBER_RE + r")\.(" + NUMBER_RE + r")(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", text)
+    if match is None:
+        return None
+    prerelease = match.group(4)
+    if prerelease:
+        for identifier in prerelease.split("."):
+            if identifier.isdigit() and not re.fullmatch(NUMBER_RE, identifier):
+                return None
+    return tuple(int(x) for x in match.group(1, 2, 3)), prerelease
+
+
+def cmp_wren(a, b):
+    ca = parse_wren(a)
+    cb = parse_wren(b)
+    cc = cmp_plain(".".join(str(x) for x in ca[0]), ".".join(str(x) for x in cb[0]))
+    if cc:
+        return cc
+    pa, pb = ca[1], cb[1]
+    if pa is None and pb is None:
+        return 0
+    if pa is None:
+        return 1
+    if pb is None:
+        return -1
+    aa, bb = pa.split("."), pb.split(".")
+    for ia, ib in zip(aa, bb):
+        an = ia.isdigit()
+        bn = ib.isdigit()
+        if an and bn:
+            ai, bi = int(ia), int(ib)
+            if ai != bi:
+                return (ai > bi) - (ai < bi)
+        elif an:
+            return 1
+        elif bn:
+            return -1
+        elif ia != ib:
+            return (ia > ib) - (ia < ib)
+    return (len(aa) > len(bb)) - (len(aa) < len(bb))
+
+
+def parse_heron(text):
+    match = re.fullmatch(r"(?:(0|[1-9][0-9]{0,8})!)?(" + NUMBER_RE + r"(?:\." + NUMBER_RE + r"){0,4})(?:(\.dev|\.post|a|b|rc)(" + NUMBER_RE + r"))?", text)
+    if match is None:
+        return None
+    epoch = int(match.group(1) or 0)
+    release = tuple(int(x) for x in match.group(2).split("."))
+    suffix = match.group(3)
+    suffix_number = int(match.group(4)) if suffix else 0
+    if suffix == ".dev":
+        rank = 0
+    elif suffix == "a":
+        rank = 1
+    elif suffix == "b":
+        rank = 2
+    elif suffix == "rc":
+        rank = 3
+    elif suffix is None:
+        rank = 4
+    else:
+        rank = 5
+    return epoch, release, rank, suffix_number
+
+
+def cmp_heron(a, b):
+    ca, cb = parse_heron(a), parse_heron(b)
+    if ca[0] != cb[0]:
+        return (ca[0] > cb[0]) - (ca[0] < cb[0])
+    n = max(len(ca[1]), len(cb[1]))
+    aa = ca[1] + (0,) * (n - len(ca[1]))
+    bb = cb[1] + (0,) * (n - len(cb[1]))
+    if aa != bb:
+        return (aa > bb) - (aa < bb)
+    if ca[2] != cb[2]:
+        return (ca[2] > cb[2]) - (ca[2] < cb[2])
+    if ca[2] != 4:
+        if ca[3] != cb[3]:
+            return (ca[3] > cb[3]) - (ca[3] < cb[3])
+    return 0
+
+
+def crane_runs(text):
+    runs = []
+    i = 0
+    while i < len(text):
+        if text[i].isdigit():
+            j = i
+            while j < len(text) and text[j].isdigit():
+                j += 1
+            runs.append(("digit", text[i:j]))
+        else:
+            j = i
+            while j < len(text) and not text[j].isdigit():
+                j += 1
+            runs.append(("nondigit", text[i:j]))
+        i = j
+    return runs
+
+
+def non_digit_rank_char(char):
+    if char == "~":
+        return -1
+    if char.isalpha() and char.isascii():
+        return 1 + ord(char.lower())
+    if char == ".":
+        return 1000
+    if char == "+":
+        return 1001
+    return ord(char)
+
+
+def cmp_crane_part(a, b):
+    aa, bb = crane_runs(a), crane_runs(b)
+    n = max(len(aa), len(bb))
+    for i in range(n):
+        ar = aa[i] if i < len(aa) else None
+        br = bb[i] if i < len(bb) else None
+        if ar is None:
+            if br is None:
+                continue
+            if br[0] == "digit":
+                bi=int(br[1])
+                if bi==0:
+                    continue
+                return -1
+            nb=[non_digit_rank_char(c) for c in br[1]]
+            end=0
+            if nb and nb[0]!=end:
+                return (end>nb[0])-(end<nb[0])
+            continue
+        if br is None:
+            if ar[0]=="digit":
+                ai=int(ar[1])
+                if ai==0:
+                    continue
+                return 1
+            na=[non_digit_rank_char(c) for c in ar[1]]
+            end=0
+            if na and na[0]!=end:
+                return (na[0]>end)-(na[0]<end)
+            continue
+        if ar[0] == br[0] == "digit":
+            ai, bi = int(ar[1]), int(br[1])
+            if ai != bi:
+                return (ai > bi) - (ai < bi)
+        else:
+            sa = ar[1] if ar is not None else ""
+            sb = br[1] if br is not None else ""
+            na = [non_digit_rank_char(c) for c in sa]
+            nb = [non_digit_rank_char(c) for c in sb]
+            if na != nb:
+                return (na > nb) - (na < nb)
+    return 0
+
+
+def parse_crane(text):
+    match = re.fullmatch(r"(?:(0|[1-9][0-9]{0,8}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?", text)
+    if match is None:
+        return None
+    for part in (match.group(2), match.group(3) or "0"):
+        for run_type, run in crane_runs(part):
+            if run_type=="digit" and (len(run)>9 or (len(run)>1 and run.startswith("0"))):
+                # Leading zeros are allowed for crane digit runs.
+                pass
+            if run_type=="digit" and len(run)>9:
+                return None
+    return int(match.group(1) or 0), match.group(2), match.group(3) or "0"
+
+
+def cmp_crane(a, b):
+    ca, cb = parse_crane(a), parse_crane(b)
+    if ca[0] != cb[0]:
+        return (ca[0] > cb[0]) - (ca[0] < cb[0])
+    cc = cmp_crane_part(ca[1], cb[1])
+    if cc:
+        return cc
+    return cmp_crane_part(ca[2], cb[2])
+
+
+def parse_version(ecosystem, text):
+    if not isinstance(text, str) or len(text) > 64:
+        return None
+    if ecosystem == "plain":
+        return PLAIN_RE.fullmatch(text) is not None
+    if ecosystem == "wren":
+        return parse_wren(text) is not None
+    if ecosystem == "heron":
+        return parse_heron(text) is not None
+    if ecosystem == "crane":
+        return parse_crane(text) is not None
+    return False
+
+
+def cmp_version(ecosystem, a, b):
+    if ecosystem == "plain":
+        return cmp_plain(a, b)
+    if ecosystem == "wren":
+        return cmp_wren(a, b)
+    if ecosystem == "heron":
+        return cmp_heron(a, b)
+    return cmp_crane(a, b)
+
+
+def package_key(ecosystem, package):
+    return ecosystem + ":" + package
+
+
+def split_package_key(key):
+    ecosystem, package = key.split(":", 1)
+    return ecosystem, package
+
+
+def empty_state():
+    return {
+        "teams": {}, "deployments": {}, "tokens": {}, "held_tokens": [],
+        "releases": {}, "advisories": {}, "exposures": {}, "exposure_history": [],
+        "plans": {}, "freezes": {}, "yanked": {}, "idempotency": {}, "max_day": 0,
+    }
+
+
+class Store:
+    def __init__(self, filename):
+        path = Path(filename)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.db.commit()
+        row = self.db.execute("SELECT value FROM state WHERE id=1").fetchone()
+        self.state = empty_state() if row is None else json.loads(row[0])
+        if row is None:
+            self.db.execute("INSERT INTO state(id,value) VALUES(1,?)", (canonical(self.state),))
+        secret = self.db.execute("SELECT value FROM metadata WHERE key='export_key'").fetchone()
+        if secret is None:
+            secret = os.urandom(32).hex()
+            self.db.execute("INSERT INTO metadata(key,value) VALUES('export_key',?)", (secret,))
+        self.export_key = secret[0].encode()
+        self.db.commit()
+
+    def save(self):
+        self.db.execute("UPDATE state SET value=? WHERE id=1", (canonical(self.state),))
+        self.db.commit()
+
+    def sign(self, state):
+        return hmac.new(self.export_key, canonical(state).encode(), hashlib.sha256).hexdigest()
+
+
+DASHBOARD = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Exposure dashboard</title></head>
+<body>
+<input id="dashboard-token" data-testid="dashboard-token" type="password">
+<button id="dashboard-open" data-testid="dashboard-open">Open</button>
+<button id="dashboard-refresh" data-testid="dashboard-refresh">Refresh</button>
+<div id="dashboard-error" data-testid="dashboard-error" hidden></div>
+<div id="summary" hidden>
+<span data-testid="summary-day"></span><span data-testid="summary-open-exposures"></span>
+<span data-testid="summary-overdue"></span><span data-testid="summary-exploited-open"></span>
+<span data-testid="summary-risk"></span>
+</div>
+<select id="exposures-ecosystem" data-testid="exposures-ecosystem">
+<option value="">Every ecosystem</option><option value="plain">plain</option>
+<option value="wren">wren</option><option value="heron">heron</option><option value="crane">crane</option>
+</select>
+<div id="exposures" data-testid="exposures"></div>
+<script>
+let token="", opened=false;
+const err=document.querySelector('[data-testid="dashboard-error"]');
+const summary=document.querySelector('#summary');
+async function load(){
+  err.hidden=true; err.textContent="";
+  try{
+    const h={'Authorization':'Bearer '+token};
+    const s=await fetch('/summary',{headers:h}); const sj=await s.json();
+    if(s.status!==200){throw {message:sj.error&&sj.error.message||"Invalid token"}}
+    for(const [k,v] of Object.entries(sj)) { const el=document.querySelector('[data-testid="summary-'+({'open_exposures':'open-exposures','exploited_open':'exploited-open'}[k]||k)+'"]'); if(el) el.textContent=v;}
+    const eco=document.querySelector('[data-testid="exposures-ecosystem"]').value;
+    const u='/exposures?limit=50'+(eco?'&ecosystem='+encodeURIComponent(eco):'');
+    const e=await fetch(u,{headers:h}); const ej=await e.json();
+    if(e.status!==200) throw {message:ej.error&&ej.error.message||"Invalid token"};
+    const box=document.querySelector('[data-testid="exposures"]'); box.innerHTML="";
+    for(const x of ej.exposures){
+      const id=x.deployment_id+'/'+x.advisory_id;
+      const row=document.createElement('div'); row.dataset.testid='exposure-'+id;
+      row.innerHTML='<span data-testid="exposure-'+id+'-package">'+x.ecosystem+' '+x.package+'</span>'+
+        '<span data-testid="exposure-'+id+'-version">'+x.version+'</span>'+
+        '<span data-testid="exposure-'+id+'-due">'+x.fix_by+'</span>'+
+        '<span data-testid="exposure-'+id+'-state">'+(x.exploited?'exploited':(x.overdue?'overdue':'open'))+'</span>';
+      box.appendChild(row);
+    }
+    summary.hidden=false; opened=true;
+  }catch(e){summary.hidden=true; boxClear(); err.textContent=e.message||"Invalid token"; err.hidden=false;}
+}
+function boxClear(){const b=document.querySelector('[data-testid="exposures"]'); if(b)b.innerHTML=""}
+document.querySelector('[data-testid="dashboard-open"]').onclick=()=>{token=document.querySelector('[data-testid="dashboard-token"]').value;load()};
+document.querySelector('[data-testid="dashboard-refresh"]').onclick=()=>load();
+document.querySelector('[data-testid="exposures-ecosystem"]').onchange=()=>{if(opened)load()};
+</script></body></html>"""
+
+
+class ExposureService:
+    def __init__(self, db_path):
+        self.store = Store(db_path)
+        self.state = self.store.state
+        self.lock = threading.RLock()
+
+    def handle(self, method, target, headers, raw=b""):
+        with self.lock:
+            try:
+                status, body = self._dispatch(method.upper(), target, headers, raw)
+            except ApiError as exc:
+                status, body = exc.status, {"error": {"code": exc.code, "message": exc.message}}
+            self.store.state = self.state
+            return status, copy.deepcopy(body)
+
+    def _dispatch(self, method, target, headers, raw):
+        parsed = urlsplit(target)
+        path, query = parsed.path, parsed.query
+        if path == "/health" and method == "GET":
+            return 200, {"status": "ok"}
+        if path == "/dashboard" and method == "GET":
+            return 200, DASHBOARD
+        if path.startswith("/_test/"):
+            return self._test(method, path, raw)
+
+        route, params, allowed = self._route(method, path)
+        identity = self._authenticate(headers)
+        if route is None:
+            error(404, "not_found", "The requested resource was not found.")
+        if identity["kind"] not in allowed:
+            error(403, "forbidden", "This caller is not allowed to make the request.")
+
+        if route in ("deployment_get", "deployment_scan", "deployment_change"):
+            deployment_id = require_id(unquote(params["deployment_id"]))
+            deployment = self.state["deployments"].get(deployment_id)
+            if deployment is None:
+                error(404, "not_found", "The requested resource was not found.")
+            if identity["kind"] == "team" and deployment["team_id"] != identity["team_id"]:
+                error(404, "not_found", "The requested resource was not found.")
+            if route == "deployment_get":
+                return 200, {"deployment": self.deployment_view(deployment)}
+            body = self.body(raw)
+            if route == "deployment_scan":
+                command = self.validate_scan(body)
+                return self.mutate(identity, path, body, headers, lambda: self.scan(deployment, command))
+            command = self.validate_change(body)
+            return self.mutate(identity, path, body, headers, lambda: self.change(deployment, command))
+
+        if route in ("advisory_get", "advisory_exploit"):
+            advisory_id = require_id(unquote(params["advisory_id"]))
+            advisory = self.state["advisories"].get(advisory_id)
+            if advisory is None:
+                error(404, "not_found", "The requested resource was not found.")
+            if route == "advisory_get":
+                return 200, {"advisory": self.advisory_view(advisory)}
+            body = self.body(raw)
+            command = self.validate_day_only(body)
+            return self.mutate(identity, path, body, headers, lambda: self.exploit(advisory, command))
+
+        if route == "freeze_create":
+            body = self.body(raw)
+            command = self.validate_freeze(body)
+            deployment = self.state["deployments"].get(command["deployment_id"])
+            if deployment is None:
+                error(404, "not_found", "The requested resource was not found.")
+            if identity["kind"] == "team" and deployment["team_id"] != identity["team_id"]:
+                error(404, "not_found", "The requested resource was not found.")
+            return self.mutate(identity, path, body, headers, lambda: self.freeze(deployment, command))
+
+        if route in ("release_create", "advisory_create", "token_create", "plan_create", "yank_create"):
+            body = self.body(raw)
+            if route == "release_create":
+                command = self.validate_release(body)
+                operation = lambda: self.release(command)
+            elif route == "advisory_create":
+                command = self.validate_advisory(body)
+                operation = lambda: self.advisory(command)
+            elif route == "token_create":
+                command = self.validate_token(body)
+                operation = lambda: self.rotate_token(command)
+            elif route == "plan_create":
+                command = self.validate_plan(body)
+                operation = lambda: self.plan(command)
+            else:
+                command = self.validate_yank(body)
+                operation = lambda: self.yank(command)
+            return self.mutate(identity, path, body, headers, operation)
+
+        if route == "exposures_get":
+            return 200, self.list_exposures(identity, query)
+        if route == "summary_get":
+            return 200, self.summary()
+        error(404, "not_found", "The requested resource was not found.")
+
+    def _route(self, method, path):
+        routes = (
+            ("POST","/releases","release_create",("feed",)),
+            ("POST","/advisories","advisory_create",("feed",)),
+            ("POST","/yanks","yank_create",("feed",)),
+            ("POST","/freezes","freeze_create",("team","ops")),
+        )
+        for method_text, literal, name, allowed in routes:
+            if method == method_text and path == literal:
+                return name, {}, allowed
+        patterns = (
+            ("GET",r"/advisories/([^/]+)","advisory_get",("ops",),"advisory_id"),
+            ("POST",r"/advisories/([^/]+)/exploited","advisory_exploit",("feed",),"advisory_id"),
+            ("GET",r"/deployments/([^/]+)","deployment_get",("team","ops"),"deployment_id"),
+            ("POST",r"/deployments/([^/]+)/scans","deployment_scan",("scanner",),"deployment_id"),
+            ("POST",r"/deployments/([^/]+)/changes","deployment_change",("ops",),"deployment_id"),
+        )
+        for method_text, pattern, name, allowed, param in patterns:
+            match = re.fullmatch(pattern, path)
+            if method == method_text and match:
+                return name, {param: match.group(1)}, allowed
+        for method_text, literal, name, allowed in (
+            ("GET","/exposures","exposures_get",("team","ops")),
+            ("POST","/plans","plan_create",("ops",)),
+            ("POST","/tokens","token_create",("ops",)),
+            ("GET","/summary","summary_get",("ops",)),
+        ):
+            if method == method_text and path == literal:
+                return name, {}, allowed
+        return None, {}, ()
+
+    def _authenticate(self, headers):
+        authorization = headers.get("authorization", "")
+        if not authorization.startswith("Bearer "):
+            error(401, "unauthenticated", "A valid bearer token is required.")
+        identity = self.state["tokens"].get(authorization[7:])
+        if identity is None:
+            error(401, "unauthenticated", "A valid bearer token is required.")
+        return identity
+
+    def body(self, raw):
+        if not raw:
+            validation("A JSON request body is required.")
+        try:
+            return json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            validation("The request body must be valid JSON.")
+
+    def _test(self, method, path, raw):
+        if path == "/_test/reset" and method == "POST":
+            body = self.body(raw)
+            state = self.reset(body)
+            self.state.clear()
+            self.state.update(state)
+            self.store.save()
+            return 204, None
+        if path == "/_test/export" and method == "GET":
+            return 200, {"format": "exposure-stage-2", "state": self.state,
+                         "signature": self.store.sign(self.state)}
+        if path == "/_test/import" and method == "POST":
+            body = self.body(raw)
+            require_object(body, ("format", "state", "signature"))
+            if body["format"] == "exposure-stage-1":
+                state = self.import_stage1(body)
+            elif body["format"] == "exposure-stage-2":
+                state = body["state"]
+                if not isinstance(body["signature"], str) or not hmac.compare_digest(
+                    body["signature"], self.store.sign(state)
+                ):
+                    validation("The export document is invalid.")
+                self.validate_stage2_state(state)
+            else:
+                validation("The export document is invalid.")
+            self.state.clear()
+            self.state.update(state)
+            self.store.save()
+            return 204, None
+        error(404, "not_found", "The requested resource was not found.")
+
+    def reset(self, body):
+        require_object(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
+        if not isinstance(body["teams"], list) or not isinstance(body["deployments"], list):
+            validation()
+        state = empty_state()
+        team_ids, deployment_ids, tokens = set(), set(), set()
+        for team in body["teams"]:
+            require_object(team, ("team_id", "token"))
+            team_id = require_id(team["team_id"])
+            token = require_string(team["token"])
+            if team_id in team_ids or token in tokens:
+                validation("ids and tokens must be unique.")
+            team_ids.add(team_id)
+            tokens.add(token)
+            state["teams"][team_id] = {"team_id": team_id}
+            state["tokens"][token] = {"kind": "team", "team_id": team_id}
+            state["held_tokens"].append(token)
+        for deployment in body["deployments"]:
+            require_object(deployment, ("deployment_id", "team_id", "criticality", "windows"))
+            deployment_id = require_id(deployment["deployment_id"])
+            team_id = require_id(deployment["team_id"])
+            if deployment_id in deployment_ids:
+                validation()
+            deployment_ids.add(deployment_id)
+            if team_id not in team_ids:
+                validation("Every deployment must belong to a listed team.")
+            criticality = require_int(deployment["criticality"], 1, 5, "criticality")
+            windows = deployment["windows"]
+            if not isinstance(windows, list) or not windows or any(not is_int(v) or v < 0 or v > 6 for v in windows) or len(set(windows)) != len(windows):
+                validation("windows must contain distinct integers from 0 to 6.")
+            state["deployments"][deployment_id] = {
+                "deployment_id": deployment_id, "team_id": team_id,
+                "criticality": criticality, "base_criticality": criticality,
+                "windows": list(windows), "base_windows": list(windows),
+                "packages": {}, "last_scan_day": None, "changes": [],
+            }
+        for token_name, kind in (
+            ("feed_token", "feed"), ("scanner_token", "scanner"), ("ops_token", "ops")
+        ):
+            token = require_string(body[token_name])
+            if token in tokens:
+                validation("ids and tokens must be unique.")
+            tokens.add(token)
+            state["tokens"][token] = {"kind": kind}
+            state["held_tokens"].append(token)
+        state["max_day"] = 0
+        return state
+
+    def validate_stage2_state(self, state):
+        required = {"teams","deployments","tokens","held_tokens","releases","advisories",
+                    "exposures","exposure_history","plans","freezes","yanked","idempotency","max_day"}
+        if not isinstance(state, dict) or set(state) != required:
+            validation("The export document is invalid.")
+        if not is_int(state["max_day"]) or state["max_day"] < 0:
+            validation("The export document is invalid.")
+        for name in ("teams","deployments","tokens","releases","advisories","exposures","plans","freezes","yanked","idempotency"):
+            if not isinstance(state[name], dict):
+                validation("The export document is invalid.")
+        if not isinstance(state["held_tokens"], list) or not isinstance(state["exposure_history"], list):
+            validation("The export document is invalid.")
+
+    def import_stage1(self, body):
+        state = body["state"]
+        if not isinstance(state, dict):
+            validation("The export document is invalid.")
+        required = {"teams","deployments","tokens","held_tokens","releases","advisories",
+                    "exposures","exposure_history","plans","idempotency","max_day"}
+        if set(state) != required:
+            validation("The export document is invalid.")
+        # Validate the stage-1 export shape.  It is imported as plain ecosystem state.
+        for name in ("teams","deployments","tokens","releases","advisories","exposures","plans","idempotency"):
+            if not isinstance(state[name], dict):
+                validation("The export document is invalid.")
+        if not isinstance(state["held_tokens"], list) or not isinstance(state["exposure_history"], list):
+            validation("The export document is invalid.")
+        state = copy.deepcopy(state)
+        state["freezes"] = {}
+        state["yanked"] = {}
+        for deployment in state["deployments"].values():
+            packages = {}
+            for package, version in deployment["packages"].items():
+                packages[package_key("plain", package)] = version
+            deployment["packages"] = packages
+        for key, advisory in state["advisories"].items():
+            advisory["ecosystem"] = "plain"
+        for key, exposure in state["exposures"].items():
+            exposure["ecosystem"] = "plain"
+        for key, exposure in enumerate(state["exposure_history"]):
+            exposure["ecosystem"] = "plain"
+        plain_releases = {}
+        for package, versions in state["releases"].items():
+            plain_releases[package_key("plain", package)] = versions
+        state["releases"] = plain_releases
+        return state
+
+    def mutate(self, identity, path, body, headers, operation):
+        day = require_day(body["day"]) if isinstance(body, dict) and "day" in body else None
+        if day is None:
+            validation("day is required.")
+        key = headers.get("idempotency-key")
+        if not isinstance(key, str) or not 1 <= len(key) <= 200:
+            validation("A valid Idempotency-Key header is required.")
+        owner = identity["kind"] + (":" + identity["team_id"] if identity["kind"] == "team" else "")
+        key_id = owner + ":" + key
+        body_text = canonical(body)
+        previous = self.state["idempotency"].get(key_id)
+        if previous is not None:
+            if previous["path"] != path or previous["body"] != body_text:
+                conflict("idempotency_key_reuse", "The idempotency key was already used for a different request.")
+            return previous["status"], copy.deepcopy(previous["response"])
+        if day < self.state["max_day"]:
+            status, response = 409, {"error": {"code": "stale_time", "message": "day is lower than the highest accepted day."}}
+        else:
+            try:
+                status, response = operation()
+            except ApiError as exc:
+                status, response = exc.status, {"error": {"code": exc.code, "message": exc.message}}
+            if status in (200, 201):
+                self.state["max_day"] = max(self.state["max_day"], day)
+        self.state["idempotency"][key_id] = {"path": path, "body": body_text,
+                                              "status": status, "response": copy.deepcopy(response)}
+        self.store.save()
+        return status, response
+
+    def ecosystem_field(self, body):
+        if "ecosystem" not in body:
+            return "plain"
+        return require_ecosystem(body["ecosystem"])
+
+    def validate_release(self, body):
+        require_fields(body, ("ecosystem","package","version","day"), ("package","version","day"))
+        ecosystem = self.ecosystem_field(body)
+        package = require_package(body["package"])
+        version = require_string(body["version"])
+        if len(version) > 64 or not parse_version(ecosystem, version):
+            validation("version is invalid.")
+        return {"ecosystem": ecosystem, "package": package, "version": version, "day": require_day(body["day"])}
+
+    def release(self, command):
+        eco, package, text, day = command["ecosystem"], command["package"], command["version"], command["day"]
+        key = package_key(eco, package)
+        released = self.state["releases"].setdefault(key, {})
+        for released_text in released:
+            if cmp_version(eco, released_text, text) == 0:
+                conflict("already_released", "That package version has already been released.")
+        released[text] = day
+        return 201, {"release": {"ecosystem": eco, "package": package, "version": text, "day": day}}
+
+    def validate_advisory(self, body):
+        require_fields(body, ("ecosystem","advisory_id","package","ranges","severity","likelihood","day"),
+                       ("advisory_id","package","ranges","severity","likelihood","day"))
+        eco = self.ecosystem_field(body)
+        advisory_id = require_id(body["advisory_id"])
+        package = require_package(body["package"])
+        if not isinstance(body["ranges"], list) or not 1 <= len(body["ranges"]) <= 10:
+            validation("ranges must contain 1 to 10 entries.")
+        ranges = []
+        for item in body["ranges"]:
+            require_object(item, ("introduced","fixed"))
+            introduced, fixed = item["introduced"], item["fixed"]
+            if introduced is not None:
+                if len(introduced) > 64 or not parse_version(eco, introduced):
+                    validation("version is invalid.")
+            if fixed is not None:
+                if len(fixed) > 64 or not parse_version(eco, fixed):
+                    validation("version is invalid.")
+            if introduced is not None and fixed is not None and cmp_version(eco, introduced, fixed) >= 0:
+                validation("introduced must be older than fixed.")
+            ranges.append({"introduced": introduced, "fixed": fixed})
+        severity = require_int(body["severity"], 0, 100, "severity")
+        likelihood = require_int(body["likelihood"], 0, 1000, "likelihood")
+        day = require_day(body["day"])
+        return {"ecosystem":eco,"advisory_id":advisory_id,"package":package,"ranges":ranges,
+                "severity":severity,"likelihood":likelihood,"day":day}
+
+    def in_range(self, eco, version, item):
+        if item["introduced"] is not None and cmp_version(eco, version, item["introduced"]) < 0:
+            return False
+        if item["fixed"] is not None and cmp_version(eco, version, item["fixed"]) >= 0:
+            return False
+        return True
+
+    def advisory(self, command):
+        if command["advisory_id"] in self.state["advisories"]:
+            conflict("already_exists", "That advisory id already exists.")
+        record = {
+            "advisory_id": command["advisory_id"], "ecosystem": command["ecosystem"],
+            "package": command["package"], "ranges": command["ranges"],
+            "severity": command["severity"], "likelihood": command["likelihood"],
+            "published_day": command["day"], "exploited_day": None,
+        }
+        self.state["advisories"][record["advisory_id"]] = record
+        for deployment in self.state["deployments"].values():
+            self.sync_exposure(deployment, record, command["day"])
+        return 201, {"advisory": self.advisory_view(record)}
+
+    def validate_day_only(self, body):
+        require_object(body, ("day",))
+        return {"day": require_day(body["day"])}
+
+    def exploit(self, advisory, command):
+        if advisory["exploited_day"] is not None:
+            conflict("already_exploited", "That advisory is already flagged as exploited.")
+        advisory["exploited_day"] = command["day"]
+        return 200, {"advisory": self.advisory_view(advisory)}
+
+    def validate_scan(self, body):
+        require_fields(body, ("day","packages"), ("day","packages"))
+        day = require_day(body["day"])
+        if not isinstance(body["packages"], list):
+            validation("packages must be a list.")
+        packages = {}
+        for item in body["packages"]:
+            require_fields(item, ("ecosystem","package","version"), ("package","version"))
+            eco = self.ecosystem_field(item)
+            package = require_package(item["package"])
+            version = require_string(item["version"])
+            if len(version) > 64 or not parse_version(eco, version):
+                validation("version is invalid.")
+            key = package_key(eco, package)
+            if key in packages:
+                validation("A package may appear only once in a scan.")
+            packages[key] = version
+        return {"day": day, "packages": packages}
+
+    def scan(self, deployment, command):
+        for key, text in command["packages"].items():
+            eco, package = split_package_key(key)
+            released = self.state["releases"].get(key, {})
+            if not any(cmp_version(eco, released_text, text) == 0 for released_text in released):
+                conflict("unknown_release", "The scanned package version has not been released.")
+        deployment["packages"] = command["packages"]
+        deployment["last_scan_day"] = command["day"]
+        for advisory in self.state["advisories"].values():
+            self.sync_exposure(deployment, advisory, command["day"])
+        return 200, {"deployment": self.deployment_view(deployment)}
+
+    def validate_change(self, body):
+        require_fields(body, ("day","criticality","windows"), ("day",))
+        day = require_day(body["day"])
+        if "criticality" not in body and "windows" not in body:
+            validation("A change must include criticality or windows.")
+        change = {"day": day}
+        if "criticality" in body:
+            change["criticality"] = require_int(body["criticality"],1,5,"criticality")
+        if "windows" in body:
+            windows = body["windows"]
+            if not isinstance(windows,list) or not windows or any(not is_int(v) or v<0 or v>6 for v in windows) or len(set(windows)) != len(windows):
+                validation("windows must contain distinct integers from 0 to 6.")
+            change["windows"] = list(windows)
+        return change
+
+    def change(self, deployment, change):
+        if "criticality" in change:
+            deployment["criticality"] = change["criticality"]
+        if "windows" in change:
+            deployment["windows"] = change["windows"]
+        deployment["changes"].append(change)
+        return 200, {"deployment": self.deployment_view(deployment)}
+
+    def validate_token(self, body):
+        common = {"token","day"}
+        if set(body) == common | {"team_id"}:
+            selector = "team"
+        elif set(body) == common | {"role"} and body["role"] in ("feed","scanner"):
+            selector = body["role"]
+        elif set(body) == common | {"feed"} and body["feed"] is True:
+            selector = "feed"
+        elif set(body) == common | {"scanner"} and body["scanner"] is True:
+            selector = "scanner"
+        elif set(body) == common | {"role","team_id"} and body["role"] == "team":
+            selector = "team"
+        else:
+            validation("Token rotation must name exactly one caller.")
+        token = require_string(body["token"])
+        day = require_day(body["day"])
+        team_id = require_id(body["team_id"]) if selector == "team" else None
+        return {"selector":selector,"token":token,"day":day,"team_id":team_id}
+
+    def rotate_token(self, command):
+        selector, token, team_id = command["selector"], command["token"], command["team_id"]
+        if team_id is not None and team_id not in self.state["teams"]:
+            error(404,"not_found","The requested resource was not found.")
+        if token in self.state["held_tokens"]:
+            conflict("token_taken","That token has already been held.")
+        identity = {"kind":"team","team_id":team_id} if selector=="team" else {"kind":selector}
+        for old_token, old_identity in list(self.state["tokens"].items()):
+            if old_identity == identity:
+                del self.state["tokens"][old_token]
+        self.state["tokens"][token] = identity
+        self.state["held_tokens"].append(token)
+        answer = {"token":{"day":command["day"]}}
+        answer["token"]["team_id"] = team_id if selector=="team" else selector
+        if selector!="team":
+            answer["token"]["role"] = selector
+            del answer["token"]["team_id"]
+        return 200, answer
+
+    def validate_yank(self, body):
+        require_fields(body, ("ecosystem","package","version","day"), ("package","version","day"))
+        eco = self.ecosystem_field(body)
+        package = require_package(body["package"])
+        text = require_string(body["version"])
+        if len(text)>64 or not parse_version(eco,text):
+            validation("version is invalid.")
+        return {"ecosystem":eco,"package":package,"version":text,"day":require_day(body["day"])}
+
+    def yank(self, command):
+        eco, package, text, day = command["ecosystem"], command["package"], command["version"], command["day"]
+        key = package_key(eco, package)
+        released = self.state["releases"].get(key, {})
+        released_text = None
+        for candidate in released:
+            if candidate=="__yanked__":
+                continue
+            if cmp_version(eco,candidate,text)==0:
+                released_text = candidate
+                break
+        if released_text is None:
+            conflict("unknown_release","The package version has not been released.")
+        yanked = self.state["yanked"].setdefault(key, [])
+        if released_text in yanked:
+            conflict("already_yanked","That release is already yanked.")
+        yanked.append(released_text)
+        return 200, {"yank":{"ecosystem":eco,"package":package,"version":released_text,"day":day}}
+
+    def validate_freeze(self, body):
+        require_object(body, ("deployment_id","from","until","day"))
+        day = require_day(body["day"])
+        from_day = require_day(body["from"])
+        until = require_day(body["until"])
+        if from_day < day or until < from_day:
+            validation("freeze bounds are invalid.")
+        return {"deployment_id":require_id(body["deployment_id"]),
+                "from":from_day,"until":until,"day":day}
+
+    def freeze(self, deployment, command):
+        if command["from"] < command["day"] or command["until"] < command["from"]:
+            validation("freeze bounds are invalid.")
+        freeze = {"deployment_id":deployment["deployment_id"],"from":command["from"],
+                  "until":command["until"],"day":command["day"]}
+        freeze_id = str(len(self.state["freezes"]))
+        while freeze_id in self.state["freezes"]:
+            freeze_id += "_"
+        self.state["freezes"][freeze_id] = freeze
+        return 201, {"freeze":{"deployment_id":freeze["deployment_id"],"from":freeze["from"],
+                               "until":freeze["until"],"day":freeze["day"]}}
+
+    def is_frozen(self, deployment_id, day):
+        return any(f["deployment_id"]==deployment_id and f["from"]<=day<=f["until"]
+                   for f in self.state["freezes"].values())
+
+    def validate_plan(self, body):
+        require_object(body, ("day","slots"))
+        return {"day":require_day(body["day"]),"slots":require_int(body["slots"],0,1000,"slots")}
+
+    def plan(self, command):
+        day, slots = command["day"], command["slots"]
+        if str(day) in self.state["plans"]:
+            conflict("already_planned","A plan already exists for that day.")
+        candidates = []
+        for exposure in self.state["exposures"].values():
+            deployment = self.state["deployments"][exposure["deployment_id"]]
+            if self.is_frozen(deployment["deployment_id"], day):
+                continue
+            if day%7 not in self.windows_on(deployment,day):
+                continue
+            advisory = self.state["advisories"][exposure["advisory_id"]]
+            eco, package = advisory["ecosystem"], advisory["package"]
+            key = package_key(eco,package)
+            current = deployment["packages"].get(key)
+            if current is None:
+                continue
+            weight = self.weight(exposure,advisory,self.criticality_on(deployment,day),day)
+            candidates.append((-weight,exposure["deployment_id"],exposure["advisory_id"],
+                               eco,package,advisory["ranges"]))
+        candidates.sort(key=lambda x:(x[0],x[1],x[2]))
+        upgrades = []
+        used_slots = 0
+        already = set()
+        already_groups = set()
+        for _,deployment_id,advisory_id,eco,package,ranges in candidates:
+            dep_pkg = (deployment_id,eco,package)
+            if dep_pkg in already:
+                continue
+            deployment = self.state["deployments"][deployment_id]
+            key = package_key(eco,package)
+            current = deployment["packages"].get(key)
+            if current is None:
+                continue
+            choices = []
+            released = self.state["releases"].get(key,{})
+            yanked = self.state["yanked"].get(key,[])
+            for text in released:
+                if text in yanked:
+                    continue
+                if cmp_version(eco,text,current)<=0:
+                    continue
+                if not any(self.in_range(eco,text,item) for item in ranges):
+                    choices.append(text)
+            if not choices:
+                continue
+            choices.sort(key=cmp_to_key(lambda a,b:cmp_version(eco,a,b)))
+            target = choices[0]
+            group = (eco,package,target) if eco!="plain" else (eco,package,target,deployment_id)
+            if eco!="plain":
+                slot_cost = 0 if group in already_groups else 1
+            else:
+                slot_cost = 1
+            if used_slots+slot_cost>slots:
+                continue
+            if slot_cost:
+                used_slots += 1
+            if eco!="plain":
+                already_groups.add(group)
+            already.add(dep_pkg)
+            upgrades.append({"deployment_id":deployment_id,"ecosystem":eco,"package":package,"version":target})
+        plan = {"day":day,"slots":slots,"upgrades":upgrades}
+        self.state["plans"][str(day)] = plan
+        return 201, {"plan":plan}
+
+    def sync_exposure(self, deployment, advisory, day):
+        eco, package = advisory["ecosystem"], advisory["package"]
+        key = package_key(eco,package)
+        exposure_key = deployment["deployment_id"]+"/"+advisory["advisory_id"]
+        existing = self.state["exposures"].get(exposure_key)
+        version = deployment["packages"].get(key)
+        exposed = version is not None and any(self.in_range(eco,version,r) for r in advisory["ranges"])
+        if exposed and (existing is None or existing["closed_day"] is not None):
+            severity = advisory["severity"]
+            duration = 7 if severity>=90 else 30 if severity>=70 else 90 if severity>=40 else 180
+            self.state["exposures"][exposure_key] = {
+                "deployment_id":deployment["deployment_id"],"advisory_id":advisory["advisory_id"],
+                "ecosystem":eco,"package":package,"version":version,"opened_day":day,
+                "fix_by":day+duration,"closed_day":None,
+            }
+        elif exposed and existing is not None:
+            existing["version"] = version
+        elif not exposed and existing is not None:
+            existing["closed_day"] = day
+            self.state["exposure_history"].append(existing)
+            del self.state["exposures"][exposure_key]
+
+    def deployment_view(self, deployment):
+        packages = []
+        for key, version in deployment["packages"].items():
+            eco, package = split_package_key(key)
+            packages.append({"ecosystem":eco,"package":package,"version":version})
+        packages.sort(key=lambda x:(x["ecosystem"],x["package"]))
+        return {"deployment_id":deployment["deployment_id"],"team_id":deployment["team_id"],
+                "criticality":deployment["criticality"],"windows":list(deployment["windows"]),
+                "packages":packages,"last_scan_day":deployment["last_scan_day"]}
+
+    def advisory_view(self, advisory):
+        return {"advisory_id":advisory["advisory_id"],"ecosystem":advisory["ecosystem"],
+                "package":advisory["package"],"ranges":advisory["ranges"],
+                "severity":advisory["severity"],"likelihood":advisory["likelihood"],
+                "published_day":advisory["published_day"],"exploited_day":advisory["exploited_day"]}
+
+    def criticality_on(self, deployment, day):
+        value = deployment["base_criticality"]
+        for change in deployment["changes"]:
+            if change["day"]>day:
+                break
+            if "criticality" in change:
+                value = change["criticality"]
+        return value
+
+    def windows_on(self, deployment, day):
+        value = deployment["base_windows"]
+        for change in deployment["changes"]:
+            if change["day"]>day:
+                break
+            if "windows" in change:
+                value = change["windows"]
+        return value
+
+    def weight(self, exposure, advisory, criticality, day):
+        exploited = advisory["exploited_day"] is not None and advisory["exploited_day"]<=day
+        overdue = day>exposure["fix_by"]
+        return criticality*advisory["severity"]*(10 if exploited else 1)*(5 if overdue else 1)
+
+    def exposure_view(self, exposure):
+        advisory = self.state["advisories"][exposure["advisory_id"]]
+        return {"deployment_id":exposure["deployment_id"],"advisory_id":exposure["advisory_id"],
+                "ecosystem":exposure["ecosystem"],"package":exposure["package"],
+                "version":exposure["version"],"opened_day":exposure["opened_day"],
+                "fix_by":exposure["fix_by"],
+                "exploited":advisory["exploited_day"] is not None,
+                "overdue":self.state["max_day"]>exposure["fix_by"]}
+
+    def list_exposures(self, identity, query):
+        try:
+            values = parse_qs(query,keep_blank_values=True,strict_parsing=True)
+        except ValueError:
+            validation("The query string is invalid.")
+        allowed = {"deployment_id","limit","after","ecosystem"}
+        if not set(values).issubset(allowed) or any(len(v)!=1 for v in values.values()):
+            validation("The query string is invalid.")
+        deployment_id = values.get("deployment_id",[None])[0]
+        if deployment_id is not None:
+            deployment_id = require_id(deployment_id)
+            deployment = self.state["deployments"].get(deployment_id)
+            if deployment is None or (identity["kind"]=="team" and deployment["team_id"]!=identity["team_id"]):
+                error(404,"not_found","The requested resource was not found.")
+        eco = values.get("ecosystem",[None])[0]
+        if eco is not None:
+            require_ecosystem(eco)
+        limit_text = values.get("limit",["100"])[0]
+        if not re.fullmatch(r"[0-9]+",limit_text):
+            validation("limit must be an integer from 1 to 500.")
+        limit=int(limit_text)
+        if not 1<=limit<=500:
+            validation("limit must be an integer from 1 to 500.")
+        after=values.get("after",[None])[0]
+        after_pair=None
+        if after is not None:
+            parts=after.split("/")
+            if len(parts)!=2 or any(ID_RE.fullmatch(p) is None for p in parts):
+                validation("after must contain two ids separated by '/'.")
+            after_pair=(parts[0],parts[1])
+        rows=[]
+        for exposure in self.state["exposures"].values():
+            if deployment_id is not None and exposure["deployment_id"]!=deployment_id:
+                continue
+            if eco is not None and exposure["ecosystem"]!=eco:
+                continue
+            deployment=self.state["deployments"][exposure["deployment_id"]]
+            if identity["kind"]=="team" and deployment["team_id"]!=identity["team_id"]:
+                continue
+            order=(exposure["deployment_id"],exposure["advisory_id"])
+            if after_pair is not None and order<=after_pair:
+                continue
+            rows.append((order,self.exposure_view(exposure)))
+        rows.sort(key=lambda x:x[0])
+        has_more=len(rows)>limit
+        return {"exposures":[v for _,v in rows[:limit]],"has_more":has_more}
+
+    def summary(self):
+        day=self.state["max_day"]
+        opened=list(self.state["exposures"].values())
+        overdue=0
+        exploited=0
+        risk=0
+        for exposure in opened:
+            advisory=self.state["advisories"][exposure["advisory_id"]]
+            deployment=self.state["deployments"][exposure["deployment_id"]]
+            if day>exposure["fix_by"]: overdue+=1
+            if advisory["exploited_day"] is not None: exploited+=1
+            risk+=self.weight(exposure,advisory,self.criticality_on(deployment,day),day)
+        return {"day":day,"open_exposures":len(opened),"overdue":overdue,
+                "exploited_open":exploited,"risk":risk}
+
+
+class Handler(BaseHTTPRequestHandler):
+    service=None
+    protocol_version="HTTP/1.1"
+    def do_GET(self):
+        self.serve_request()
+    def do_POST(self):
+        self.serve_request()
+    def serve_request(self):
+        try:
+            length=int(self.headers.get("Content-Length","0"))
+        except ValueError:
+            length=-1
+        if length<0:
+            status,body=422,{"error":{"code":"validation_failed","message":"The request body is invalid."}}
+        else:
+            raw=self.rfile.read(length) if length else b""
+            headers={k.lower():v for k,v in self.headers.items()}
+            if isinstance(self.service,dict):
+                status,body=self.service
+            else:
+                try:
+                    status,body=self.service.handle(self.command,self.path,headers,raw)
+                except Exception:
+                    logging.exception("Unhandled request error")
+                    status,body=500,{"error":{"code":"internal_error","message":"The service could not complete the request."}}
+        if isinstance(body,str):
+            payload=body.encode()
+            content_type="text/html; charset=utf-8"
+        elif body is None:
+            payload=b""
+            content_type=None
+        else:
+            payload=json.dumps(body,ensure_ascii=False,separators=(",",":")).encode()
+            content_type="application/json; charset=utf-8"
+        self.send_response(status)
+        if content_type:
+            self.send_header("Content-Type",content_type)
+        self.send_header("Content-Length",str(len(payload)))
+        self.send_header("Connection","close")
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+        self.close_connection=True
+    def log_message(self,fmt,*args):
+        logging.info("%s - %s",self.address_string(),fmt%args)
+
+
+def main():
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL","INFO"))
+    port=int(os.environ.get("PORT","8080"))
+    db_path=os.environ.get("STATE_PATH","/data/exposure.sqlite3")
+    service=ExposureService(db_path)
+    Handler.service=service
+    server=ThreadingHTTPServer(("0.0.0.0",port),Handler)
+    server.daemon_threads=True
+    logging.info("Exposure Stage 2 listening on port %s",port)
+    server.serve_forever()
+
+
+if __name__=="__main__":
+    main()
