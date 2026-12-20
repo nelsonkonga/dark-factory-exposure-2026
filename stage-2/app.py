@@ -240,14 +240,18 @@ def cmp_crane_part(a, b):
                 continue
             if br[0] == "digit":
                 bi = int(br[1])
-                return -1 if bi != 0 else 0
+                if bi != 0:
+                    return -1
+                continue
             cc = cmp_crane_nondigit("", br[1])
             if cc:
                 return cc
         if br is None:
             if ar[0]=="digit":
                 ai = int(ar[1])
-                return 1 if ai != 0 else 0
+                if ai != 0:
+                    return 1
+                continue
             cc = cmp_crane_nondigit(ar[1], "")
             if cc:
                 return cc
@@ -988,19 +992,27 @@ class ExposureService:
             if not choices:
                 continue
             choices.sort(key=cmp_to_key(lambda a,b:cmp_version(eco,a,b)))
-            if eco != "plain":
-                existing_targets = [
-                    text for text in choices
-                    if (eco, package, text) in already_groups
-                ]
-                target = existing_targets[0] if existing_targets else choices[0]
-            else:
-                target = choices[0]
+            target = choices[0]
             group = (eco,package,target) if eco!="plain" else (eco,package,target,deployment_id)
             if eco!="plain":
                 slot_cost = 0 if group in already_groups else 1
             else:
                 slot_cost = 1
+            if eco!="plain" and slot_cost==1 and used_slots==slots:
+                target = None
+                for candidate in choices:
+                    candidate_group=(eco,package,candidate)
+                    if candidate_group in already_groups:
+                        target=candidate
+                        group=candidate_group
+                        slot_cost=0
+                        break
+            if eco!="plain" and slot_cost==1 and used_slots<slots:
+                # The oldest closing release is preferred while a new slot can be used.
+                target=choices[0]
+                group=(eco,package,target)
+            if target is None:
+                continue
             if used_slots+slot_cost>slots:
                 continue
             if slot_cost:

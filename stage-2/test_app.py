@@ -289,8 +289,52 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertLess(cmp_crane("1.0~rc1-1", "1.0-1"), 0)
         self.assertLess(cmp_crane("1.0A", "1.0a"), 0)
         self.assertLess(cmp_crane("1.0~", "1.0"), 0)
+        self.assertLess(cmp_crane("1.0~", "1."), 0)
         self.assertLess(cmp_crane_part("A", "a"), 0)
         self.assertGreater(cmp_crane("1.2a", "1.2a~"), 0)
+
+    def test_shared_slot_with_remaining_slot_prefers_oldest_closing_target(self):
+        self.call("POST", "/_test/reset", {
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0]},
+                {"deployment_id": "d2", "team_id": "t1", "criticality": 3, "windows": [0]},
+                {"deployment_id": "d3", "team_id": "t1", "criticality": 3, "windows": [0]},
+            ],
+            "feed_token": "feed-token",
+            "scanner_token": "scanner-token",
+            "ops_token": "ops-token",
+        })
+        for version, key in (("0.0", "policy-r0"), ("2.0", "policy-r2"), ("3.0", "policy-r3")):
+            self.call("POST", "/releases", {
+                "ecosystem": "heron", "package": "libz", "version": version, "day": 0,
+            }, "feed-token", key)
+        self.call("POST", "/deployments/d1/scans", {
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "2.0"}],
+        }, "scanner-token", "policy-scan-d1")
+        self.call("POST", "/deployments/d2/scans", {
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "0.0"}],
+        }, "scanner-token", "policy-scan-d2")
+        self.call("POST", "/deployments/d3/scans", {
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "0.0"}],
+        }, "scanner-token", "policy-scan-d3")
+        self.call("POST", "/advisories", {
+            "ecosystem": "heron", "advisory_id": "H1", "package": "libz",
+            "ranges": [{"introduced": "2.0", "fixed": "3.0"}],
+            "severity": 80, "likelihood": 100, "day": 2,
+        }, "feed-token", "policy-advisory-d1")
+        self.call("POST", "/advisories", {
+            "ecosystem": "heron", "advisory_id": "H2", "package": "libz",
+            "ranges": [{"introduced": "0.0", "fixed": "2.0"}],
+            "severity": 80, "likelihood": 100, "day": 2,
+        }, "feed-token", "policy-advisory-d2")
+        status, response = self.call("POST", "/plans", {
+            "day": 7, "slots": 2,
+        }, "ops-token", "policy-plan")
+        self.assertEqual(status, 201)
+        upgrades = {u["deployment_id"]: u["version"] for u in response["plan"]["upgrades"]}
+        self.assertEqual(upgrades["d1"], "3.0")
+        self.assertEqual(upgrades["d2"], "2.0")
 
     def test_freeze_idempotency_and_stale_checks_precede_unknown_deployment(self):
         self.service.state["max_day"] = 10
