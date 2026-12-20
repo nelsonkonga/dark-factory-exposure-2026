@@ -9,7 +9,6 @@ import re
 import sqlite3
 import threading
 from functools import cmp_to_key
-from itertools import combinations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -1361,31 +1360,80 @@ class ExposureService:
         ))
         candidates=list({(u["ecosystem"],u["package"],u["version"]):u for u in candidates}.values())
         remaining=slots-used_slots
-        for count in range(1,len(candidates)+1):
-            for selected in combinations(candidates,count):
-                selected_keys={(u["ecosystem"],u["package"]) for u in selected}
-                if len(selected_keys)!=len(selected):
-                    continue
-                slot_groups=set(already_groups)
-                cost=0
-                for upgrade in selected:
-                    group=(upgrade["ecosystem"],upgrade["package"],upgrade["version"])
-                    if upgrade["ecosystem"]!="plain" and group in slot_groups:
+        existing_groups=set(already_groups)
+        free_packages={
+            (candidate["ecosystem"],candidate["package"])
+            for candidate in candidates
+            if candidate["ecosystem"]!="plain"
+            and (candidate["ecosystem"],candidate["package"],candidate["version"]) in existing_groups
+        }
+        free_candidates=len(free_packages)
+        max_count=min(len(candidates),free_candidates+max(0,remaining))
+        existing_signature=tuple(sorted(
+            (u["ecosystem"],u["package"],u["version"]) for u in existing
+        ))
+        cache_key=(
+            deployment["deployment_id"],exposure["advisory_id"],existing_signature,
+            tuple((u["ecosystem"],u["package"],u["version"]) for u in candidates),
+            tuple(sorted(existing_groups)),remaining,
+        )
+        cache=getattr(self,"_fallback_cache",None)
+        if cache is not None and cache_key in cache:
+            result=cache[cache_key]
+            return (copy.deepcopy(result[0]),result[1]) if result is not None else (None,0)
+        rule_cache=getattr(self,"_rule3_cache",None)
+        package_state=tuple(sorted(deployment["packages"].items()))
+
+        def viable_sets(count):
+            def walk(start, needed, selected, selected_keys, groups, cost):
+                if needed==0:
+                    yield selected,cost
+                    return
+                last=len(candidates)-needed
+                for index in range(start,last+1):
+                    candidate=candidates[index]
+                    package_key=(candidate["ecosystem"],candidate["package"])
+                    if package_key in selected_keys:
                         continue
-                    cost+=1
-                    if upgrade["ecosystem"]!="plain":
-                        slot_groups.add(group)
-                if cost>remaining:
-                    continue
+                    group=(candidate["ecosystem"],candidate["package"],candidate["version"])
+                    extra=int(candidate["ecosystem"]=="plain" or group not in groups)
+                    next_cost=cost+extra
+                    if next_cost>remaining:
+                        continue
+                    next_groups=groups
+                    if candidate["ecosystem"]!="plain" and extra:
+                        next_groups=groups|{group}
+                    yield from walk(index+1,needed-1,selected+[candidate],
+                                    selected_keys|{package_key},next_groups,next_cost)
+            return walk(0,count,[],set(),existing_groups,0)
+
+        for count in range(1,max_count+1):
+            for selected,cost in viable_sets(count):
                 combined=copy.deepcopy(existing)
                 combined.extend({"deployment_id":deployment["deployment_id"],**u} for u in selected)
-                if not self.upgrades_rule3_holds(deployment,combined):
+                rule_key=(
+                    deployment["deployment_id"],package_state,
+                    tuple(sorted((u["ecosystem"],u["package"],u["version"])
+                                 for u in combined)),
+                )
+                holds=(rule_cache[rule_key] if rule_cache is not None and rule_key in rule_cache
+                       else self.upgrades_rule3_holds(deployment,combined))
+                if rule_cache is not None:
+                    rule_cache[rule_key]=holds
+                if not holds:
                     continue
                 if self.set_closes_exposure(deployment,exposure,combined):
-                    return list(selected),cost
+                    result=(list(selected),cost)
+                    if cache is not None:
+                        cache[cache_key]=result
+                    return result
+        if cache is not None:
+            cache[cache_key]=None
         return None,0
 
     def plan(self, command):
+        self._fallback_cache={}
+        self._rule3_cache={}
         day, slots = command["day"], command["slots"]
         if str(day) in self.state["plans"]:
             conflict("already_planned","A plan already exists for that day.")
@@ -1509,6 +1557,8 @@ class ExposureService:
                 break
         plan = {"day":day,"slots":slots,"upgrades":upgrades}
         self.state["plans"][str(day)] = plan
+        del self._fallback_cache
+        del self._rule3_cache
         return 201, {"plan":plan}
 
     def _plan_slot_count(self, upgrades):

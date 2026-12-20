@@ -3,9 +3,11 @@ import http.client
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from app import ExposureService, Handler, cmp_crane, cmp_crane_part
 
@@ -677,6 +679,59 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertIn(("d1", "api", "1.1.0"), upgrades)
         self.assertIn(("d2", "libz", "1.2.0"), upgrades)
         self.assertEqual(self.service._plan_slot_count(response["plan"]["upgrades"]), 2)
+
+    def test_fallback_search_prunes_candidates_beyond_remaining_slots(self):
+        deployment = self.service.state["deployments"]["d1"]
+        deployment["packages"] = {}
+        self.service.state["releases"] = {}
+        for index in range(24):
+            package = f"pkg{index:02}"
+            key = "plain:" + package
+            deployment["packages"][key] = "1.0.0"
+            self.service.state["releases"][key] = {
+                "1.0.0": {"day": 0, "requires": []},
+                "2.0.0": {"day": 0, "requires": []},
+            }
+        self.service._current_plan_upgrades = []
+        self.service._fallback_cache = {}
+        self.service._rule3_cache = {}
+        exposure = {"ecosystem": "plain", "advisory_id": "A1"}
+
+        with patch.object(self.service, "upgrades_rule3_holds", return_value=True) as rule_check, \
+             patch.object(self.service, "set_closes_exposure", return_value=False):
+            start = time.monotonic()
+            result = self.service.fallback_set_for_exposure(
+                deployment, exposure, slots=2, used_slots=0, already_groups=set())
+            repeated = self.service.fallback_set_for_exposure(
+                deployment, {**exposure, "advisory_id": "A2"},
+                slots=2, used_slots=0, already_groups=set())
+            duration = time.monotonic() - start
+
+        self.assertEqual(result, (None, 0))
+        self.assertEqual(repeated, (None, 0))
+        self.assertEqual(rule_check.call_count, 24 + (24 * 23 // 2))
+        self.assertLess(duration, 1.0)
+
+    def test_fallback_reuses_a_shared_slot_when_no_slots_remain(self):
+        deployment = self.service.state["deployments"]["d1"]
+        deployment["packages"] = {"wren:libz": "1.0.0"}
+        self.service.state["releases"] = {"wren:libz": {
+            "1.0.0": {"day": 0, "requires": []},
+            "2.0.0": {"day": 0, "requires": []},
+        }}
+        self.service._current_plan_upgrades = []
+        self.service._fallback_cache = {}
+        self.service._rule3_cache = {}
+        exposure = {"ecosystem": "wren", "advisory_id": "A1"}
+
+        with patch.object(self.service, "upgrades_rule3_holds", return_value=True), \
+             patch.object(self.service, "set_closes_exposure", return_value=True):
+            selected, cost = self.service.fallback_set_for_exposure(
+                deployment, exposure, slots=0, used_slots=0,
+                already_groups={("wren", "libz", "2.0.0")})
+
+        self.assertEqual(selected, [{"ecosystem": "wren", "package": "libz", "version": "2.0.0"}])
+        self.assertEqual(cost, 0)
 
     def test_wren_freeze_yank_and_oldest_target_policy(self):
         for package, version, key in (
