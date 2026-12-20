@@ -290,6 +290,7 @@ class ExposureServiceTests(unittest.TestCase):
         self.assertLess(cmp_crane("1.0A", "1.0a"), 0)
         self.assertLess(cmp_crane("1.0~", "1.0"), 0)
         self.assertLess(cmp_crane_part("A", "a"), 0)
+        self.assertGreater(cmp_crane("1.2a", "1.2a~"), 0)
 
     def test_freeze_idempotency_and_stale_checks_precede_unknown_deployment(self):
         self.service.state["max_day"] = 10
@@ -321,23 +322,26 @@ class ExposureServiceTests(unittest.TestCase):
             "scanner_token": "scanner-token",
             "ops_token": "ops-token",
         })
-        self.call("POST", "/releases", {
-            "ecosystem": "heron", "package": "libz", "version": "2.1", "day": 0,
-        }, "feed-token", "shared-release")
-        self.call("POST", "/releases", {
-            "ecosystem": "heron", "package": "libz", "version": "1.9", "day": 0,
-        }, "feed-token", "shared-release-current")
+        for version, key in (("0.0", "shared-r0"), ("2.0", "shared-r2"), ("3.0", "shared-r3")):
+            self.call("POST", "/releases", {
+                "ecosystem": "heron", "package": "libz", "version": version, "day": 0,
+            }, "feed-token", key)
         self.call("POST", "/deployments/d1/scans", {
-            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "1.9"}],
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "2.0"}],
         }, "scanner-token", "shared-scan-d1")
         self.call("POST", "/deployments/d2/scans", {
-            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "1.9"}],
+            "day": 1, "packages": [{"ecosystem": "heron", "package": "libz", "version": "0.0"}],
         }, "scanner-token", "shared-scan-d2")
         self.call("POST", "/advisories", {
             "ecosystem": "heron", "advisory_id": "H1", "package": "libz",
-            "ranges": [{"introduced": "1.9", "fixed": "2.1"}],
+            "ranges": [{"introduced": "2.0", "fixed": "3.0"}],
             "severity": 80, "likelihood": 100, "day": 2,
-        }, "feed-token", "shared-advisory")
+        }, "feed-token", "shared-advisory-d1")
+        self.call("POST", "/advisories", {
+            "ecosystem": "heron", "advisory_id": "H2", "package": "libz",
+            "ranges": [{"introduced": "0.0", "fixed": "2.0"}],
+            "severity": 80, "likelihood": 100, "day": 2,
+        }, "feed-token", "shared-advisory-d2")
         status, response = self.call("POST", "/plans", {
             "day": 7, "slots": 1,
         }, "ops-token", "shared-plan")

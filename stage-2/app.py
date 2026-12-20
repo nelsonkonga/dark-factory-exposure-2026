@@ -215,6 +215,20 @@ def non_digit_rank_char(char):
     return ord(char)
 
 
+def cmp_crane_nondigit(a, b):
+    n = max(len(a), len(b))
+    for i in range(n):
+        ca = a[i] if i < len(a) else None
+        cb = b[i] if i < len(b) else None
+        if ca is None and cb is None:
+            continue
+        ra = 0 if ca is None else non_digit_rank_char(ca)
+        rb = 0 if cb is None else non_digit_rank_char(cb)
+        if ra != rb:
+            return (ra > rb) - (ra < rb)
+    return 0
+
+
 def cmp_crane_part(a, b):
     aa, bb = crane_runs(a), crane_runs(b)
     n = max(len(aa), len(bb))
@@ -225,26 +239,18 @@ def cmp_crane_part(a, b):
             if br is None:
                 continue
             if br[0] == "digit":
-                bi=int(br[1])
-                if bi==0:
-                    continue
-                return -1
-            nb=[non_digit_rank_char(c) for c in br[1]]
-            end=0
-            if nb and nb[0]!=end:
-                return (end>nb[0])-(end<nb[0])
-            continue
+                bi = int(br[1])
+                return -1 if bi != 0 else 0
+            cc = cmp_crane_nondigit("", br[1])
+            if cc:
+                return cc
         if br is None:
             if ar[0]=="digit":
-                ai=int(ar[1])
-                if ai==0:
-                    continue
-                return 1
-            na=[non_digit_rank_char(c) for c in ar[1]]
-            end=0
-            if na and na[0]!=end:
-                return (na[0]>end)-(na[0]<end)
-            continue
+                ai = int(ar[1])
+                return 1 if ai != 0 else 0
+            cc = cmp_crane_nondigit(ar[1], "")
+            if cc:
+                return cc
         if ar[0] == br[0] == "digit":
             ai, bi = int(ar[1]), int(br[1])
             if ai != bi:
@@ -252,10 +258,9 @@ def cmp_crane_part(a, b):
         else:
             sa = ar[1] if ar is not None else ""
             sb = br[1] if br is not None else ""
-            na = [non_digit_rank_char(c) for c in sa]
-            nb = [non_digit_rank_char(c) for c in sb]
-            if na != nb:
-                return (na > nb) - (na < nb)
+            cc = cmp_crane_nondigit(sa, sb)
+            if cc:
+                return cc
     return 0
 
 
@@ -983,7 +988,14 @@ class ExposureService:
             if not choices:
                 continue
             choices.sort(key=cmp_to_key(lambda a,b:cmp_version(eco,a,b)))
-            target = choices[0]
+            if eco != "plain":
+                existing_targets = [
+                    text for text in choices
+                    if (eco, package, text) in already_groups
+                ]
+                target = existing_targets[0] if existing_targets else choices[0]
+            else:
+                target = choices[0]
             group = (eco,package,target) if eco!="plain" else (eco,package,target,deployment_id)
             if eco!="plain":
                 slot_cost = 0 if group in already_groups else 1
